@@ -3,8 +3,8 @@ function [SleepState] = thetaEpochs(basepath, varargin)
 % Find theta and non-theta epochs using the theta ratio determined by the SleepScoreMaster
 %
 % Note:
-%   - theta and non-theta are only determined during wake state
-%   - non-theta is determined by high emg and low theta, so most likely chewing or grooming
+%   - theta requires both theta ratio and EMG to exceed their thresholds
+%   - other wake seconds with valid measurements are labeled non-theta
 
 % F.Sharif 2020
 %    =========================================================================
@@ -34,25 +34,28 @@ basename = basenameFromBasepath(basepath);
 sleepstatepath = fullfile(basepath, [basename, '.SleepState.states.mat']);
 load(sleepstatepath, 'SleepState')
 
-thratio = SleepState.detectorinfo.detectionparms.SleepScoreMetrics.thratio;
-ththr = SleepState.detectorinfo.detectionparms.SleepScoreMetrics.histsandthreshs.THthresh;
-emg = SleepState.detectorinfo.detectionparms.SleepScoreMetrics.EMG;
-emgthr = SleepState.detectorinfo.detectionparms.SleepScoreMetrics.histsandthreshs.EMGthresh;
+metrics = SleepState.detectorinfo.detectionparms.SleepScoreMetrics;
+ththr = metrics.histsandthreshs.THthresh;
+emgthr = metrics.histsandthreshs.EMGthresh;
+ts = SleepState.idx.timestamps(:);
 
-% determine high theta and also high emg
-Theta_NDX = thratio > ththr & emg > emgthr;
-
-A(:, 1) = SleepState.idx.states;
-A(Theta_NDX, 2) = 7;
-
-% non theta is determined by wake state and low theta
-Non_thetaNDX = A(:, 1) == 1 & A(:, 2) == 0;
-A(Non_thetaNDX, 2) = 9;
+% ignoretime removes metric rows. Match timestamps to within one microsecond.
+[matched, stateRows] = ismembertol(double(metrics.t_clus(:)), double(ts), 1e-6, 'DataScale', 1);
+assert(all(matched) && numel(unique(stateRows)) == numel(stateRows), ...
+    'Metric timestamps must map uniquely onto the state timeline.');
+assert(numel(metrics.thratio) == numel(stateRows) && numel(metrics.EMG) == numel(stateRows), ...
+    'Each metric timestamp must have a theta ratio and an EMG value.');
+thratio = nan(size(ts));
+emg = nan(size(ts));
+thratio(stateRows) = metrics.thratio;
+emg(stateRows) = metrics.EMG;
+measured = isfinite(thratio) & isfinite(emg);
+isTheta = @(thetaThreshold, emgThreshold) measured & thratio > thetaThreshold & emg > emgThreshold;
 
 if manual_thres
     figure();
-    ts = SleepState.detectorinfo.detectionparms.SleepScoreMetrics.t_clus;
-    theta_intervals = ts(findIntervals(A(:, 2) == 7));
+    bounds = findIntervals(isTheta(ththr, emgthr));
+    theta_intervals = [ts(bounds(:, 1)), ts(bounds(:, 2))];
 
     ax1 = subplot(2, 1, 1);
     plot(ts, thratio)
@@ -73,15 +76,13 @@ if manual_thres
     linkaxes([ax1, ax2], 'x');
     disp('Feel free to change "ththr" and/or emgthr then type "dbcont" to continue.')
     keyboard;
-
-    % determine high theta and also high emg
-    Theta_NDX = thratio > ththr & emg > emgthr;
-
-    A(Theta_NDX, 2) = 7;
 end
 
-% store results
-SleepState.idx.theta_epochs.states = A(:, 2);
+% Apply the final thresholds on the state timeline, leaving unmeasured bins at zero.
+labels = zeros(size(ts));
+labels(measured & SleepState.idx.states(:) == 1) = 9;
+labels(isTheta(ththr, emgthr)) = 7;
+SleepState.idx.theta_epochs.states = labels;
 SleepState.idx.theta_epochs.timestamps = SleepState.idx.timestamps;
 SleepState.idx.theta_epochs.statenames{7} = 'THETA';
 SleepState.idx.theta_epochs.statenames{9} = 'nonTHETA';
